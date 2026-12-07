@@ -35,19 +35,49 @@ export function barOf(percent: number, width: number = WIDTH): { filled: string;
   return { filled: '█'.repeat(filled), rest: '░'.repeat(width - filled) }
 }
 
+/** `tokens` over the window as a whole percentage, the way /context rounds it. */
+export function percentOf(tokens: number, window: number): number {
+  return Math.round((tokens / window) * 100)
+}
+
+// The compaction window /context measures against, keyed by the model's window so
+// a model switch reads it again. Module state: a reload starts it over, which only
+// costs one more local estimate.
+let compactionWindow: { modelWindow: number; tokens: number } | null = null
+
+async function windowFor($: EngineInterface, modelWindow: number): Promise<number> {
+  if (compactionWindow?.modelWindow === modelWindow) return compactionWindow.tokens
+  try {
+    // "summary" estimates locally; "full" would call the token-count API each time.
+    const { context } = await $.session.usage({ breakdown: 'summary' })
+    const raw = context.breakdown?.rawMaxTokens
+    if (raw && raw > 0) {
+      compactionWindow = { modelWindow, tokens: raw }
+      return raw
+    }
+  } catch {
+    // Fall through to the model's window: a bar that reads low beats no bar.
+  }
+  return modelWindow
+}
+
 async function sample($: EngineInterface): Promise<void> {
   try {
     const { context } = await $.session.usage()
     // Undefined until the live window's first API response: a new or just-compacted
     // session has nothing to show, and 0% would be a lie rather than a blank.
-    if (context.percent === undefined) {
+    if (context.percent === undefined || context.tokens === undefined) {
       await update($, reading, () => null)
       return
     }
+    // Measured against the compaction window, not the model's: auto-compact fires
+    // there, so a bar over the model's window (1M) read far below /context and its
+    // warnings came after auto-compact had already run.
+    const window = await windowFor($, context.window)
     const next: ContextReading = {
-      percent: context.percent,
-      tokens: context.tokens ?? 0,
-      window: context.window,
+      percent: percentOf(context.tokens, window),
+      tokens: context.tokens,
+      window,
     }
     await update($, reading, () => next)
   } catch {

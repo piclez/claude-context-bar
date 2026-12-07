@@ -12,6 +12,9 @@ ctx ██████░░░░░░░░  43%
 | 60% to 80% | yellow | `→ /compact` |
 | over 80% | red | `→ /compact now` |
 
+The percentage is measured against the compaction window, the same one `/context` uses, so the two agree
+and the warnings come before auto-compact. On a large model window (1M) that is well below the model's limit.
+
 The bar is blank in a new or just-compacted session, until the first API response. It follows the main
 thread only; subagent turns do not move it.
 

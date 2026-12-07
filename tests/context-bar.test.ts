@@ -1,24 +1,49 @@
 import { expect, test } from 'claude-code/testing'
-import type { On, RenderElement } from 'claude-code'
+import type { Engine } from 'claude-code/testing'
+import type { On, RenderElement, SessionContextBreakdown } from 'claude-code'
 
 const SURFACES = ['terminal', 'desktop'] as const
 // Stands in for whatever the engine draws there: '? for shortcuts', the mode pills.
 const HINT = '? for shortcuts   \u23f5\u23f5 bypass permissions on'
 
-/** The engine's floor: nothing sits beneath the plugin unless the test puts it there. */
-function engine(on: On, percent: number | undefined): void {
-  on('session.usage', () => ({
-    value: {
-      startedAt: 0,
-      context: { tokens: percent === undefined ? undefined : percent * 2000, window: 200000, percent },
-      rateLimits: [],
-    },
-  }))
+type Fake = {
+  /** Input tokens of the last response; undefined before the first one. */
+  tokens: number | undefined
+  /** The model's window, the status line's `context_window_size`. */
+  modelWindow?: number
+  /** The compaction window /context measures against; null for no breakdown. */
+  compactionWindow?: number | null
+}
+
+/**
+ * The engine's floor: nothing sits beneath the plugin unless the test puts it there.
+ * Counts the breakdown reads, so a test can check the window is read once.
+ */
+function engine(on: On, fake: Fake): { breakdownReads: () => number } {
+  const modelWindow = fake.modelWindow ?? 200000
+  const compactionWindow = fake.compactionWindow === undefined ? modelWindow : fake.compactionWindow
+  let reads = 0
+  on('session.usage', ($, e) => {
+    const percent = fake.tokens === undefined ? undefined : Math.round((fake.tokens / modelWindow) * 100)
+    const breakdown =
+      e?.breakdown && compactionWindow !== null
+        ? ({ rawMaxTokens: compactionWindow, maxTokens: compactionWindow } as unknown as SessionContextBreakdown)
+        : undefined
+    if (e?.breakdown) reads += 1
+    return {
+      value: {
+        startedAt: 0,
+        context: { tokens: fake.tokens, window: modelWindow, percent, ...(breakdown ? { breakdown } : {}) },
+        rateLimits: [],
+      },
+    }
+  })
   // The band is the plugin's to draw; the floor answers with an empty one, so a
   // test that expects no band asserts on this rather than on a refusal.
   on('ui.render', () => ({ type: 'Box', children: [] }))
   on('session.start', () => ({ cwd: '/tmp' }))
   on('turn.complete', () => ({ text: '' }))
+  return { breakdownReads: () => reads }
 }
 
 /** Every Text string in the drawing, in order, so a test reads the band as shown. */
@@ -35,8 +60,10 @@ function texts(node: RenderElement): string[] {
   return out
 }
 
-async function bandAt($: Parameters<Parameters<typeof test>[1]>[0], on: On, percent: number | undefined, surface: typeof SURFACES[number]) {
-  engine(on, percent)
+type Harness = Engine
+
+async function mountWith($: Harness, on: On, fake: Fake, surface: typeof SURFACES[number] = 'terminal') {
+  const floor = engine(on, fake)
   await $.session.start({ cwd: '/tmp', surface: null, isInteractive: true })
   const ui = await $.ui.mount({
     plugin: 'context-bar',
@@ -44,6 +71,12 @@ async function bandAt($: Parameters<Parameters<typeof test>[1]>[0], on: On, perc
     component: 'PromptHint',
     props: { isDraft: false, isWorking: false, hint: HINT },
   })
+  return { ui, floor }
+}
+
+/** A band at `percent` of a 200k window that is also the compaction window. */
+async function bandAt($: Harness, on: On, percent: number | undefined, surface: typeof SURFACES[number]) {
+  const { ui } = await mountWith($, on, { tokens: percent === undefined ? undefined : percent * 2000 }, surface)
   return ui
 }
 
@@ -106,7 +139,40 @@ test('a subagent turn does not resample the session window', async ($, on) => {
   await $.session.start({ cwd: '/tmp', surface: null, isInteractive: true })
   const afterStart = calls
 
-  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'sub-1', reason: 'end_turn' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'sub-1', reason: 'answer' })
 
   expect(calls).toBe(afterStart)
+})
+
+test('measures against the compaction window, as /context does', async ($, on) => {
+  // 218k tokens: 22% of a 1M model window, 55% of a 400k compaction window.
+  const { ui } = await mountWith($, on, { tokens: 218000, modelWindow: 1000000, compactionWindow: 400000 })
+  const shown = texts(await ui.drawn()).join('')
+
+  expect(shown).toContain('55%')
+  expect(shown).not.toContain('22%')
+})
+
+test('warns before auto-compact on a large model window', async ($, on) => {
+  // 340k of a 1M model window is 34%, calm; of a 400k compaction window, 85%.
+  const { ui } = await mountWith($, on, { tokens: 340000, modelWindow: 1000000, compactionWindow: 400000 })
+
+  expect(texts(await ui.drawn()).join('')).toContain('→ /compact now')
+})
+
+test('falls back to the model window when there is no breakdown', async ($, on) => {
+  const { ui } = await mountWith($, on, { tokens: 218000, modelWindow: 1000000, compactionWindow: null })
+
+  expect(texts(await ui.drawn()).join('')).toContain('22%')
+})
+
+test('reads the compaction window once per model window', async ($, on) => {
+  const { floor } = await mountWith($, on, { tokens: 100000, modelWindow: 1000000, compactionWindow: 400000 })
+  const afterStart = floor.breakdownReads()
+
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
+
+  expect(afterStart).toBe(1)
+  expect(floor.breakdownReads()).toBe(1)
 })
